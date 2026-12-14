@@ -1520,6 +1520,8 @@ async function _retryTask(el, task) {
     if (task.type === 'serve' && task.payload._cmd) {
       _removeTask(task.sessionId);
       _launchServeTask(task.name, task.payload.repo_id, task.payload._cmd, task.payload._fields, task.remoteHost || '');
+    } else if (task.payload._dep && task.payload._cmd) {
+      await _retryDependencyInstall(task);
     } else {
       uiModule.showToast('Retrying download — progress may look reset while HuggingFace checks cached files, then it should resume.', 7000);
       _updateTask(task.sessionId, {
@@ -1529,6 +1531,46 @@ async function _retryTask(el, task) {
       });
       _retryDownload(task.name, task.payload, task.sessionId);
     }
+  }
+}
+
+// A dependency/driver install (payload._dep) is a shell command, not a
+// HuggingFace repo: /api/model/download rejects its repo_id. Relaunch the
+// recorded command the way it was started (/api/model/serve) and keep it a
+// download card, so dependency completion handling still applies.
+async function _retryDependencyInstall(task) {
+  const payload = task.payload;
+  const remoteHost = payload.remote_host || task.remoteHost || '';
+  const fail = (reason) => {
+    uiModule.showToast('Install retry failed: ' + String(reason).slice(0, 300), {
+      duration: 20000, action: 'OK', onAction: () => {},
+    });
+    _updateTask(task.sessionId, { status: 'crashed', _retrying: false });
+  };
+  try {
+    const res = await _fetchWithTimeout('/api/model/serve', {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        // Server-side pip installs need a package-spec-like id (no spaces).
+        repo_id: String(payload.repo_id || task.name || 'dependency').trim().replace(/\s+/g, '_'),
+        cmd: payload._cmd,
+        remote_host: remoteHost || undefined,
+        ssh_port: task.sshPort || _getPort(task) || undefined,
+        env_prefix: payload.env_prefix || undefined,
+        platform: payload.platform || task.platform || undefined,
+      }),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data.ok) {
+      fail(data.detail || data.error || `HTTP ${res.status}`);
+      return;
+    }
+    _removeTask(task.sessionId);
+    _addTask(data.session_id, task.name, 'download', payload);
+    uiModule.showToast(`Retrying ${task.name}…`, 4000);
+  } catch (err) {
+    fail(err.message);
   }
 }
 
